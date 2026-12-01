@@ -1,0 +1,9 @@
+# Section 2 · write this BEFORE `python run.py s2 matrix`. The run records when this file was saved.
+# check local suggests a worker count. Choose n_workers below before you predict.
+# matrix uses this count; an explicit --n must match it. Do not edit after measuring.
+# A number and one sentence of why. Wrong predictions cost nothing; missing reasoning does.
+# n_workers = 6: this Mac has 6 performance + 2 efficiency cores; 6 keeps every worker on a fast core.
+n_workers: 6
+w1_route_cost:   {threads: 0.95, processes: 3.5, async: 1.0, why: "Pure-Python loop holds the GIL, so threads take turns (slightly slower from switching) and async runs the CPU work in the loop with no await; processes each have their own GIL, but 16 tasks over 6 workers is 3 rounds (max 5.3x) minus spawn start-up and pickling."}
+w2_checksum:     {threads: 3.5, processes: 3.0, async: 1.0, why: "sha256 over 1 MB blocks runs in C and releases the GIL, so threads run in parallel up to 3 rounds of 16/6 (max 5.3x), capped further by memory bandwidth; processes do the same but pay spawn start-up on a short job; async has no await so it stays sequential."}
+w3_remote_call:  {threads: 5.5, processes: 4.5, async: 5.8, why: "Each call is 60 ms of waiting with almost no CPU, so all modes overlap waits and 6 in flight gives up to 6x (96 calls: 16 rounds instead of 96); async has the least overhead, threads a little more, processes lose most to spawn start-up and pickling."}
