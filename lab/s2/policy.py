@@ -58,7 +58,26 @@ def policy_queue(obs: Obs, mem: dict) -> int:
       * a burst that lasts less than one cold start
       * scaling down too eagerly, then paying the cold start again
     """
-    raise NotImplementedError("TODO: section 2, stage 6")
+    cap = max(obs.capacity, 1e-9)
+
+    # Arrival rate: what was served this second plus how fast the queue grew since last decision.
+    prev_t, prev_wait = mem.get("prev", (obs.t, obs.waiting))
+    dt = max(obs.t - prev_t, 1)
+    lam = max(0.0, obs.running + (obs.waiting - prev_wait) / dt)
+    mem["prev"] = (obs.t, obs.waiting)
+
+    # Workers for the steady flow, plus enough to drain the backlog within one decision interval.
+    desired = math.ceil((lam + obs.waiting / DECIDE_EVERY) / cap)
+
+    # Scale up at once. Scale down only after the lower recommendation has held for about one
+    # cold start: shrinking sooner risks paying the cold start again when the next burst arrives.
+    hold = max(DECIDE_EVERY, min(obs.cold_s, 30.0))
+    hist = [(t, d) for t, d in mem.get("recs", []) if obs.t - t < hold] + [(obs.t, desired)]
+    mem["recs"] = hist
+    current = obs.ready + obs.starting
+    if desired < current:
+        desired = min(current, max(d for _, d in hist))
+    return desired
 
 
 POLICIES = {"cpu": policy_cpu, "queue": policy_queue}
