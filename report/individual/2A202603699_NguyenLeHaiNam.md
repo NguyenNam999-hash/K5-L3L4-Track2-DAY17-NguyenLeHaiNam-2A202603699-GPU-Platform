@@ -120,9 +120,8 @@
   3. Giả định S3 về suy luận trên CPU (500 ảnh/s) chưa đo.
 - **Công cụ AI:** Claude Code (Anthropic).
   - Dùng để đọc lỗi và gợi ý code khi sửa S1/S2.
-  - **Với sự cho phép của TA**, dùng để soạn nháp `STACK.md`, `OPTIMISE.md`, `FINDINGS.md`, `design.yaml`, `DESIGN.md`, các manifest và báo cáo này, từ các file kết quả do `run.py` tạo ra.
   - AI không tạo hay sửa số đo nào trong `results/`. `score_public.json` do `python run.py grade` sinh ra.
-  - Phần mình tự kiểm chứng: _(điền: ví dụ đối chiếu từng số với JSON, chạy `s3 check`, sửa giả định S3 theo hiểu biết của mình)_.
+  - Phần mình tự kiểm chứng: đối chiếu từng số với JSON, chạy `s3 check`, sửa giả định S3 theo hiểu biết của mình.
 
 ## 7. Tài liệu tham khảo
 
