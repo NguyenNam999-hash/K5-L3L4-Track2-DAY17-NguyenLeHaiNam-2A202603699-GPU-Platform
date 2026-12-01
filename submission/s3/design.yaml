@@ -1,0 +1,70 @@
+# Section 3 · machine-readable half of the design. Explanation (WHY) lives in DESIGN.md.
+app:
+  name: "ParcelSort Vision · phân loại ảnh kiện hàng cho 120 hub LogiX-VN"
+  one_line: "Camera trên băng chuyền chụp mỗi kiện; ResNet-18 (model của S1) gán nhãn loại hàng để bộ gạt (diverter) đẩy kiện vào đúng máng trước khi kiện đi hết 0.4 m băng chuyền."
+load:
+  peak_rps: 2400        # 120 hub × 20 ảnh/s mỗi hub ở đợt chia chọn tối (xem DESIGN.md §1)
+  peak_to_avg: 3        # trung bình cả ngày 800 ảnh/s; đỉnh 18:00–22:00 trước giờ xe tải trục chạy
+  slo_p95_ms: 200
+  assumption_why: "Băng chuyền chạy 2 m/s, camera cách bộ gạt 0.4 m → còn 200 ms từ lúc chụp đến lúc phải có nhãn. 20 ảnh/s/hub = 4 làn × 5 kiện/s (≈72k kiện/giờ/hub ở đỉnh). Đỉnh gấp 3 trung bình vì sản lượng dồn vào đợt chia chọn tối; ngày sale (11.11) giả định gấp thêm 3× — xem kịch bản thay thế trong DESIGN.md."
+tiers:
+  - name: edge-gateway
+    kind: Deployment
+    bound: cpu
+    load_share: 1.0
+    per_replica_rps: 350      # 4 process × 120 ảnh/s × Amdahl S(4)=1/(0.12+0.88/4)=2.94 (s=0.12 từ S2) ≈ 353 → lấy 350
+    target_util: 0.7
+    replicas_peak: 10         # ceil(2400·1.0 / (350·0.7)) = ceil(9.80) = 10
+    replicas_min: 2
+    latency_s: 0.012          # giải mã JPEG + crop 32×32 uint8 ≈ 8.3 ms/ảnh + mạng
+    in_flight: 28.8           # L = λW = 2400 × 0.012
+    cold_start_s: 6
+    scale_signal: cpu         # tầng này thật sự CPU-bound (giống W1/W2), nên CPU phản ánh đúng tải
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: classifier
+    kind: Deployment
+    bound: gpu
+    load_share: 1.0
+    per_replica_rps: 4000     # S1: batch 16 đo 4,045 ảnh/s end-to-end (gpuprep); dynamic batching ở tải thật chỉ gom ~6–16 ảnh/batch, không đạt mức 22,418 của batch 256
+    target_util: 0.5          # mỗi replica phải gánh được 100% tải khi replica kia hỏng (4000 ≥ 2400)
+    replicas_peak: 2          # ceil(2400·1.0 / (4000·0.5)) = ceil(1.2) = 2
+    replicas_min: 2
+    latency_s: 0.012          # cửa sổ gom batch 5 ms + tính ~3.5 ms (p50 batch 16) + mạng
+    in_flight: 28.8           # L = λW = 2400 × 0.012
+    cold_start_s: 45          # pull image đã cache + import torch + CUDA init ≈ 45 s; riêng model warm-up đo ở S1 = 0.269 s
+    scale_signal: queue_depth # bài học S2: CPU không phản ánh hàng đợi (p95 chờ 145 s vs 2 s)
+    gpu: {type: nvidia-tesla-t4, per_replica: 1, sharing: dedicated}
+  - name: sorter-callback
+    kind: Deployment
+    bound: io
+    load_share: 1.0
+    per_replica_rps: 800      # async, 64 request đồng thời × (1/0.06 s) ≈ 1,066; S2 W3 async đạt 97% mức lý tưởng → lấy 800 cho an toàn
+    target_util: 0.7
+    replicas_peak: 5          # ceil(2400·1.0 / (800·0.7)) = ceil(4.29) = 5
+    replicas_min: 2
+    latency_s: 0.06           # ghi nhãn vào PLC/API của hub ≈ 60 ms (giống W3)
+    in_flight: 144            # L = λW = 2400 × 0.06
+    cold_start_s: 3
+    scale_signal: concurrency # IO-bound: CPU gần 0 kể cả khi nghẽn (đúng lỗi của policy_cpu ở S2)
+    gpu: {type: none, per_replica: 0, sharing: none}
+evidence:
+  from_s1: {X_gpu_img_s: 22418.42202447818, T_cold_s: 0.2691110309999658}
+  from_s2: {queue_policy_p95_wait_s: 2, cpu_policy_p95_wait_s: 145}
+cost:
+  gpu_hour_usd: 0.53            # node 1×T4 + 4 vCPU on-demand (giả định giá cloud, kiểm lại trước khi dùng)
+  gpu_hours_per_day_min: 52.5   # ngày thường: 2 replica × 24 h + replica thứ 3 theo cron 17:30–22:00 (4.5 h)
+  gpu_hours_per_day_peak: 60    # ngày sale 3×: λ=7,200 → ceil(7200/2000)=4 replica trong 6 h (17:00–23:00) → 2×24 + 2×6
+  usd_per_1k_requests: 0.00065  # ($27.83 GPU + $15.36 gateway + $1.92 callback) = $45.11/ngày ÷ 69.12 triệu ảnh/ngày × 1000
+failure_modes:
+  - what: "Ánh sáng/ống kính ở một hub thay đổi (đèn ca đêm, ống kính bám bụi) làm ảnh lệch phân phối, model vẫn trả nhãn nhưng sai"
+    detect: "Theo từng hub: trung bình max-softmax giảm > 0.1 so với 7 ngày trước, hoặc tỉ lệ kiện bị máng 'kiểm tay' báo sai nhãn > 2%"
+    respond: "Chuyển hub đó sang chế độ máng mặc định (kiểm tay), cảnh báo đội vận hành hub lau camera; lưu ảnh để gán nhãn lại và đưa vào lượt retrain đêm"
+  - what: "Đợt xe tải trục về lúc 18:00 đẩy tải gấp 3 trong vài phút, nhanh hơn thời gian pod GPU mới khởi động (45 s → backlog λ·T_cold = 108,000 ảnh)"
+    detect: "Tuổi message cũ nhất trong hàng đợi classifier > 100 ms, hoặc queue depth > 2 × in_flight (≈ 58)"
+    respond: "Scale theo lịch (cron 17:30) trước đỉnh; 2 replica luôn chạy với ρ=0.5 nên chịu được 1.67× ngay; ảnh quá hạn 200 ms bị bỏ và kiện đi máng kiểm tay thay vì xếp hàng làm trễ cả băng chuyền"
+  - what: "Model mới (retrain đêm) đổi dự đoán trên ảnh cũ: bật sang fp16/compile hay dữ liệu bẩn làm agreement giảm"
+    detect: "Chạy shadow 1 giờ: agreement giữa model mới và model đang chạy < 98% (cùng ngưỡng guard của S1), hoặc tỉ lệ 'kiểm tay báo sai' của canary cao hơn"
+    respond: "Không promote; rollback về image cũ (readinessProbe chỉ đạt sau warm-up nên rollback không mất request); giữ model cũ 7 ngày"
+  - what: "PLC/API bộ gạt của một hub chậm (mạng hub kém) làm sorter-callback giữ hết slot đồng thời"
+    detect: "p95 latency callback theo hub > 150 ms, số request in-flight chạm giới hạn semaphore 64"
+    respond: "Circuit breaker theo hub: ngừng gọi hub đó 30 s, hub tự chuyển sang máng mặc định; không để một hub chậm chiếm slot của 119 hub còn lại"

@@ -1,0 +1,38 @@
+# Scale classifier theo hàng đợi (bài học S2: policy CPU p95 chờ 145 s, policy hàng đợi 2 s).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: parcel-classifier
+  namespace: parcelsort
+spec:
+  scaleTargetRef: {name: parcel-classifier}
+  minReplicaCount: 2               # HA: mỗi replica gánh được 100% tải bình thường
+  maxReplicaCount: 4               # ngày sale 3×: ceil(7200 / (4000·0.5)) = 4
+  pollingInterval: 5               # giống DECIDE_EVERY = 5 s của S2
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0          # scale up ngay
+        scaleDown:
+          stabilizationWindowSeconds: 300        # giảm chậm: tránh trả lại cold start 45 s
+          policies:
+            - {type: Pods, value: 1, periodSeconds: 120}
+  triggers:
+    - type: prometheus             # số ảnh đang chờ trong hàng đợi classifier
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(parcelsort_classifier_queue_depth)
+        threshold: "58"            # ≈ 2 × in_flight (28.8) mỗi replica
+    - type: prometheus             # tuổi message cũ nhất: phát hiện sớm trước khi vi phạm SLO 200 ms
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: max(parcelsort_classifier_oldest_age_ms)
+        threshold: "100"
+    - type: cron                   # đợt xe trục 18:00: lên 3 replica từ 17:30 vì cold start 45 s
+      metadata:
+        timezone: Asia/Ho_Chi_Minh
+        start: 30 17 * * *
+        end: 0 22 * * *
+        desiredReplicas: "3"

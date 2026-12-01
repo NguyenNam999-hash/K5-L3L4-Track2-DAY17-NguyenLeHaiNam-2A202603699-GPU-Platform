@@ -1,0 +1,74 @@
+# Tầng quan trọng nhất: classifier (GPU). 2 replica luôn chạy, mỗi replica 1 T4 riêng.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parcel-classifier
+  namespace: parcelsort
+  labels: {app: parcel-classifier, tier: classifier}
+spec:
+  replicas: 2                      # replicas_min trong design.yaml; KEDA điều chỉnh từ đây
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}   # luôn giữ đủ 2 replica Ready khi đổi model
+  selector:
+    matchLabels: {app: parcel-classifier}
+  template:
+    metadata:
+      labels: {app: parcel-classifier, tier: classifier}
+    spec:
+      nodeSelector:
+        cloud.google.com/gke-accelerator: nvidia-tesla-t4
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      affinity:
+        podAntiAffinity:           # 2 replica nằm trên 2 node khác nhau: 1 node hỏng vẫn còn 1 GPU
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: parcel-classifier}
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: classifier
+          image: registry.example.com/parcelsort/classifier:resnet18-chlast-fp16
+          env:
+            - {name: S1_STEP, value: chlast}        # cấu hình đã export ở S1 (không dùng compile: cold 24.8 s)
+            - {name: MAX_BATCH, value: "64"}
+            - {name: BATCH_WINDOW_MS, value: "5"}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: metrics, containerPort: 9090}
+          resources:
+            requests: {cpu: "3", memory: 6Gi, nvidia.com/gpu: 1}
+            limits: {memory: 8Gi, nvidia.com/gpu: 1}
+          startupProbe:                # cho tối đa 120 s để pull/import/CUDA init (đo được ~45 s)
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:              # /ready chỉ trả 200 sau khi: load weights + half + channels_last
+            httpGet: {path: /ready, port: http}   # + chạy 1 batch giả để khởi tạo cuDNN (đúng phần T_cold 0.27 s của S1)
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parcel-classifier
+  namespace: parcelsort
+spec:
+  selector: {app: parcel-classifier}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: parcel-classifier
+  namespace: parcelsort
+spec:
+  minAvailable: 1                  # bảo trì node không được rút cả 2 GPU cùng lúc
+  selector:
+    matchLabels: {app: parcel-classifier}
